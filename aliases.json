@@ -1,8 +1,10 @@
 {
+  "ETH (ethereum)": "ETHUSD",
   "us100": "USTEC",
   "nas100": "USTEC",
   "nasdaq": "USTEC",
   "nas": "USTEC",
+  "us 100": "USTEC",
   "us tech 100": "USTEC",
   "ndx": "USTEC",
   "nasdaq 100": "USTEC",
