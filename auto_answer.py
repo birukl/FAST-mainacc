@@ -47,9 +47,10 @@ UPSCALE = 1
 # download, but TEST that OCR still reads every question correctly before using it.
 DOWNLOAD_THUMB = None
 
-ONE_SHOT = True                    # answer ONE question, then stop the program
+ONE_SHOT = False                   # False = stay active ALWAYS and answer every new post
 READY_WORDS = ["ready"]            # a text message containing one of these = "get ready" -> warm up again
 WARM_EVERY = 300                   # seconds: keep connections hot while waiting for the question
+KEEP_ANSWERED = 500                # how many answered post ids to remember (memory cleanup)
 
 TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 if os.name == "nt":
@@ -85,8 +86,8 @@ FLAT_NAMES = [
 ]
 
 answered = set()
-busy = False   # a question is being processed right now
-done = False   # the one question was answered
+in_flight = 0   # number of posts being processed right now
+done = False    # only used when ONE_SHOT = True
 
 
 async def stop_soon():
@@ -96,10 +97,11 @@ async def stop_soon():
 
 
 async def keep_warm():
-    """While waiting for the question: refresh the connections every few minutes."""
+    """While waiting for questions: refresh the connections every few minutes
+    (skipped if a post is being processed, so it never slows a real answer)."""
     while not done:
         await asyncio.sleep(WARM_EVERY)
-        if not done:
+        if not done and in_flight == 0:
             await warm_up()
 
 
@@ -146,7 +148,14 @@ def build_answer(symbol, text):
 
 
 SESSION = os.environ.get("SESSION")
-client = TelegramClient(StringSession(SESSION) if SESSION else "auto_answer_session", API_ID, API_HASH)
+client = TelegramClient(
+    StringSession(SESSION) if SESSION else "auto_answer_session",
+    API_ID,
+    API_HASH,
+    connection_retries=None,   # never give up reconnecting
+    retry_delay=1,
+    auto_reconnect=True,
+)
 
 CHANNEL_INPUT = None   # resolved once at startup
 CHANNEL_ID = None
@@ -158,6 +167,10 @@ def thread_future(post_id):
     if fut is None:
         fut = asyncio.get_running_loop().create_future()
         thread_waiters[post_id] = fut
+        # memory cleanup: forget the oldest waiters that were never used
+        if len(thread_waiters) > KEEP_ANSWERED:
+            for old in list(thread_waiters)[: len(thread_waiters) - KEEP_ANSWERED]:
+                thread_waiters.pop(old, None)
     return fut
 
 
@@ -201,8 +214,8 @@ async def first_target(rpc_task, fut):
     """Whichever finds the comment thread first wins: the group update or the request."""
     pending = {rpc_task, fut}
     while pending:
-        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        for d in done:
+        done_set, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        for d in done_set:
             if d.cancelled():
                 continue
             result = d.result()
@@ -237,7 +250,7 @@ async def send_fast(peer, text, reply_id, give_up=10.0):
 
 @client.on(events.NewMessage(chats=CHANNEL))
 async def handler(event):
-    global busy, done
+    global in_flight, done
     msg = event.message
     if not msg.photo:
         if msg.text and not msg.document:
@@ -248,11 +261,14 @@ async def handler(event):
             else:
                 print("txt ignored")
         return
-    if msg.id in answered or done or busy:
+    if msg.id in answered or done:
         return
     lag = time.time() - msg.date.timestamp()   # how late Telegram delivered this post to us
     answered.add(msg.id)  # mark first so we never comment twice
-    busy = True
+    if len(answered) > KEEP_ANSWERED:          # memory cleanup for long runs
+        for old in sorted(answered)[: len(answered) - KEEP_ANSWERED]:
+            answered.discard(old)
+    in_flight += 1
 
     try:
         t0 = time.perf_counter()
@@ -271,7 +287,6 @@ async def handler(event):
             rpc_task.cancel()
             fut.cancel()
             thread_waiters.pop(msg.id, None)
-            busy = False   # allow the next photo to be tried
             alert(f"Could not answer post {msg.id}. OCR read: {text.strip()!r}")
             return
 
@@ -292,10 +307,10 @@ async def handler(event):
             asyncio.create_task(stop_soon())
         print(f"[LAG] update arrived {lag:.2f}s after the post was made")
         print(f"{symbol} | download {t1-t0:.2f}s | OCR {t2-t1:.2f}s | wait-thread {t3-t2:.2f}s | send {t4-t3:.2f}s | total {t4-t0:.2f}s")
-    except Exception as e:   # never stay locked after an error: allow the next photo to be tried
-        busy = False
+    except Exception as e:   # an error on one post never blocks the next posts
         print(f"[error] post {msg.id}: {type(e).__name__}: {e}")
-        raise
+    finally:
+        in_flight -= 1
 
 
 async def warm_up():
@@ -329,7 +344,7 @@ def set_high_priority():
 
 
 async def main():
-    print("v5")
+    print("v6 (always active)")
     set_high_priority()
     await client.start()
     global CHANNEL_INPUT, CHANNEL_ID, GROUP_INPUT
