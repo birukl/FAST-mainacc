@@ -250,6 +250,7 @@ async def handler(event):
         return
     if msg.id in answered or done or busy:
         return
+    lag = time.time() - msg.date.timestamp()   # how late Telegram delivered this post to us
     answered.add(msg.id)  # mark first so we never comment twice
     busy = True
 
@@ -289,6 +290,7 @@ async def handler(event):
         if ONE_SHOT:
             done = True
             asyncio.create_task(stop_soon())
+        print(f"[LAG] update arrived {lag:.2f}s after the post was made")
         print(f"{symbol} | download {t1-t0:.2f}s | OCR {t2-t1:.2f}s | wait-thread {t3-t2:.2f}s | send {t4-t3:.2f}s | total {t4-t0:.2f}s")
     except Exception as e:   # never stay locked after an error: allow the next photo to be tried
         busy = False
