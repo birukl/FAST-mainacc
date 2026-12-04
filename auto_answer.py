@@ -25,7 +25,9 @@ import pytesseract
 from PIL import Image, ImageOps
 from telethon import TelegramClient, events, errors, utils
 from telethon.tl import types
+from telethon.tl.functions import PingRequest
 from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.help import GetNearestDcRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, SendMessageRequest
 from telethon.sessions import StringSession
 
@@ -51,6 +53,11 @@ ONE_SHOT = False                   # False = stay active ALWAYS and answer every
 READY_WORDS = ["ready"]            # a text message containing one of these = "get ready" -> warm up again
 WARM_EVERY = 300                   # seconds: keep connections hot while waiting for the question
 KEEP_ANSWERED = 500                # how many answered post ids to remember (memory cleanup)
+PING_COUNT = 5                     # startup location report: number of pings to measure latency
+
+DC_PLACES = {
+    1: "Miami", 2: "Amsterdam", 3: "Miami", 4: "Amsterdam", 5: "Singapore",
+}
 
 TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 if os.name == "nt":
@@ -331,6 +338,63 @@ async def warm_up():
         print(f"Download warm-up skipped: {e}")
 
 
+def dc_label(dc_id):
+    if dc_id is None:
+        return "unknown"
+    return f"DC {dc_id} ({DC_PLACES.get(dc_id, '?')})"
+
+
+def entity_dc(entity):
+    """DC of a channel/group, read from its profile photo (None if it has no photo)."""
+    photo = getattr(entity, "photo", None)
+    return getattr(photo, "dc_id", None)
+
+
+async def report_location(channel_entity, group_entity):
+    """Runs ONCE at startup (before warm-up). Prints where this server is and how far it is
+    from the account, the channel and the discussion group. Never touches the answer path."""
+    print("=" * 56)
+    print("LOCATION REPORT")
+    try:
+        account_dc = client.session.dc_id
+        nearest = await client(GetNearestDcRequest())
+        print(f"Server country (seen by Telegram): {nearest.country}")
+        print(f"Nearest Telegram DC to this server: {dc_label(nearest.nearest_dc)}")
+        print(f"Your account DC:                    {dc_label(account_dc)}")
+        ch_dc = entity_dc(channel_entity)
+        gr_dc = entity_dc(group_entity) if group_entity else None
+        print(f"Channel DC (photos come from):      {dc_label(ch_dc)}")
+        if group_entity is not None:
+            print(f"Discussion group DC (comments go):  {dc_label(gr_dc)}")
+        else:
+            print("Discussion group DC:                no linked group found")
+
+        # latency to the account's DC (round trip of a tiny request)
+        times = []
+        for _ in range(PING_COUNT):
+            t = time.perf_counter()
+            await client(PingRequest(ping_id=int.from_bytes(os.urandom(6), "big")))
+            times.append((time.perf_counter() - t) * 1000)
+        print(f"Ping to account DC: avg {sum(times)/len(times):.0f} ms "
+              f"(min {min(times):.0f} / max {max(times):.0f})")
+
+        # simple advice
+        far = []
+        if ch_dc is not None and ch_dc != nearest.nearest_dc:
+            far.append(f"channel on {dc_label(ch_dc)}")
+        if gr_dc is not None and gr_dc != nearest.nearest_dc:
+            far.append(f"group on {dc_label(gr_dc)}")
+        if account_dc != nearest.nearest_dc:
+            far.append(f"account on {dc_label(account_dc)}")
+        if far:
+            print("Slower parts (not on the nearest DC): " + ", ".join(far))
+        else:
+            print("Everything is on the DC nearest to this server. Good.")
+    except Exception as e:
+        print(f"Location report skipped: {type(e).__name__}: {e}")
+    print("=" * 56)
+
+
 def set_high_priority():
     """Windows: give this process priority over other programs so nothing slows OCR/network."""
     if os.name != "nt":
@@ -344,7 +408,7 @@ def set_high_priority():
 
 
 async def main():
-    print("v6 (always active)")
+    print("v7 (always active + location report)")
     set_high_priority()
     await client.start()
     global CHANNEL_INPUT, CHANNEL_ID, GROUP_INPUT
@@ -353,6 +417,7 @@ async def main():
     CHANNEL_ID = entity.id
 
     # discussion group of the channel -> listen to it for instant comment-thread ids
+    group = None
     try:
         full = await client(GetFullChannelRequest(CHANNEL_INPUT))
         gid = full.full_chat.linked_chat_id
@@ -363,6 +428,8 @@ async def main():
             print(f"Listening to discussion group: {getattr(group, 'title', gid)}")
     except Exception as e:
         print(f"Group listener off (using request lookup only): {e}")
+
+    await report_location(entity, group)
 
     await warm_up()
     asyncio.create_task(keep_warm())
