@@ -19,9 +19,9 @@ from telethon.sessions import StringSession
 API_ID = int(os.environ.get("API_ID", 12345))
 API_HASH = os.environ.get("API_HASH", "your_api_hash")
 SESSION = os.environ.get("SESSION", "")
-CHANNEL = os.environ.get("CHANNEL") or "@algotradelab"
-TARGET = os.environ.get("TARGET") or "@algoswingtrade"
-BOT = os.environ.get("BOT") or "@GPT4Telegrambot"
+CHANNEL = "@algotradelab"
+TARGET =  "@algoswingtrade"
+BOT = "@GPT4Telegrambot"
 BOT_TIMEOUT_S = 25                   # no good answer after this many seconds -> ask again
 MAX_TRIES = 4                        # first ask + retries (ad image / timeout)
 # ----------------------------------------
