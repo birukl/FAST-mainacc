@@ -4,7 +4,6 @@ import os
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 import asyncio
-import hashlib
 import io
 import json
 import re
@@ -32,35 +31,12 @@ from telethon.tl.functions.help import GetNearestDcRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest, SendMessageRequest
 from telethon.sessions import StringSession
 
-logging.basicConfig(level=logging.WARNING, format="%(asctime)s.%(msecs)03d %(name)s: %(message)s",
-                    datefmt="%H:%M:%S")
-logging.getLogger("telethon.client.users").setLevel(logging.INFO)   # shows flood waits
-
-
-class DuplicateWatch(logging.Filter):
-    """Telethon hides RANDOM_ID_DUPLICATE inside its own retry loop (it only logs a warning and
-    sleeps 2s). We catch that warning to learn instantly that this comment was ALREADY sent
-    (by the other copy of the script, or by an earlier try of this one)."""
-    waiters = []   # asyncio.Event objects of sends that are waiting right now
-
-    def filter(self, record):
-        if "RandomIdDuplicate" in record.getMessage():
-            for ev in list(DuplicateWatch.waiters):
-                ev.set()
-            return False   # hide the noisy warning
-        return True
-
-
-logging.getLogger("telethon.client.users").addFilter(DuplicateWatch())
-DUPLICATE = object()   # send_fast result: "someone already sent this exact comment"
+logging.basicConfig(level=logging.WARNING)
 
 # ---------- SETTINGS ----------
 API_ID = int(os.environ.get("API_ID", 12345))   # from my.telegram.org
 API_HASH = os.environ.get("API_HASH", "your_api_hash")
 CHANNEL = os.environ.get("CHANNEL", "channel_username")   # channel to watch (without @)
-DEDUPE_ID = os.environ.get("DEDUPE_ID", "1") == "1"   # 1 = same comment id on every copy (needed for 2 copies)
-                                                       # 0 = old behaviour (random id) -> use when running ONE copy
-INSTANCE = os.environ.get("INSTANCE", "B")   # label for this copy (A, B ...) when running 2 copies; only used in logs
 
 DATA_FILE = "data.json"            # symbols with high/low
 ALIASES_FILE = "aliases.json"      # {"gold": "XAUUSD", "us tech 100": "NAS100", ...}
@@ -264,65 +240,18 @@ def reply_kwargs(reply_id):
     return {"reply_to_msg_id": reply_id}
 
 
-def make_random_id(channel_id, post_id):
-    """Same post -> same random_id on EVERY copy of this script (any machine, any session of the
-    same account). Telegram treats a second message with the same random_id as a duplicate and
-    ignores it, so when 2 copies race, only the first comment is posted."""
-    if not DEDUPE_ID:
-        return int.from_bytes(os.urandom(8), "big", signed=True)
-    h = hashlib.sha256(f"{channel_id}:{post_id}".encode()).digest()
-    return int.from_bytes(h[:8], "big", signed=True)
-
-
-async def send_fast(peer, text, reply_id, post_id, give_up=10.0, fresh_id=False):
-    """Direct SendMessage with a FIXED random_id (derived from the post id). If a try is slow
-    (Telethon sleeps 2s on server errors) it is cancelled and re-sent at once.
-    Returns: the sent result, DUPLICATE (this comment already exists, sent by the other copy or by
-    an earlier try), or None (could not send)."""
-    random_id = int.from_bytes(os.urandom(8), "big", signed=True) if fresh_id else make_random_id(CHANNEL_ID, post_id)
+async def send_fast(peer, text, reply_id, give_up=10.0):
+    """Direct SendMessage with a FIXED random_id. If a try is slow (Telethon sleeps 2s on server
+    errors) it is cancelled and re-sent at once; Telegram ignores duplicates of the same random_id."""
+    random_id = int.from_bytes(os.urandom(8), "big", signed=True)
     req = SendMessageRequest(peer=peer, message=text, random_id=random_id,
                              no_webpage=True, **reply_kwargs(reply_id))
-    dup = asyncio.Event()
-    DuplicateWatch.waiters.append(dup)
-    dup_task = asyncio.ensure_future(dup.wait())
     start = time.perf_counter()
-    try:
-        while time.perf_counter() - start < give_up:
-            task = asyncio.ensure_future(client(req))
-            finished, _ = await asyncio.wait({task, dup_task}, timeout=SEND_TIMEOUT,
-                                             return_when=asyncio.FIRST_COMPLETED)
-            if task in finished:
-                return task.result()
-            task.cancel()
-            if dup_task in finished:
-                return DUPLICATE
-        return None
-    finally:
-        dup_task.cancel()
-        if dup in DuplicateWatch.waiters:
-            DuplicateWatch.waiters.remove(dup)
-
-
-async def comment_exists(peer, reply_id):
-    """True/False: is there a comment of MY account in this thread? None = could not check.
-    Only used after a 'duplicate' answer, so it never slows the first copy."""
-    try:
-        async for m in client.iter_messages(peer, reply_to=reply_id, limit=60):
-            if m.out:
-                return True
-        return False
-    except Exception as e:
-        print(f"[{INSTANCE}] could not verify duplicate: {type(e).__name__}: {e}")
-        return None
-
-
-def sent_id(result):
-    """The message id inside Telegram's reply to our send (None if there is none). Logs only."""
-    if hasattr(result, "id"):
-        return result.id
-    for u in getattr(result, "updates", []):
-        if isinstance(u, types.UpdateMessageID):
-            return u.id
+    while time.perf_counter() - start < give_up:
+        try:
+            return await asyncio.wait_for(client(req), timeout=SEND_TIMEOUT)
+        except asyncio.TimeoutError:
+            continue
     return None
 
 
@@ -375,32 +304,16 @@ async def handler(event):
         sent = None
         if target:
             peer, reply_id = target
-            sent = await send_fast(peer, answer, reply_id, msg.id)
-        how = "sent"
-        if sent is DUPLICATE:
-            exists = await comment_exists(peer, reply_id)
-            if exists is False:
-                await asyncio.sleep(0.3)
-                exists = await comment_exists(peer, reply_id)
-            if exists is False:   # Telegram said duplicate but I see no comment of mine: send again, new id
-                print(f"[{INSTANCE}] duplicate reported but NO comment of mine found -> sending again")
-                sent = await send_fast(peer, answer, reply_id, msg.id, fresh_id=True)
-                how = "re-sent after unverified duplicate"
-            else:
-                how = "duplicate -> other copy already commented (verified)" if exists else "duplicate -> skipped"
+            sent = await send_fast(peer, answer, reply_id)
         if sent is None:   # fallback: the slow built-in way
             await client.send_message(CHANNEL, answer, comment_to=msg)
-            how = "sent by slow fallback"
-        if how == "sent":
-            how = f"sent | msg id {sent_id(sent)} | at {time.strftime('%H:%M:%S')}"
         t4 = time.perf_counter()
 
         if ONE_SHOT:
             done = True
             asyncio.create_task(stop_soon())
-        print(f"[{INSTANCE}] [LAG] update arrived {lag:.2f}s after the post was made")
-        print(f"[{INSTANCE}] RESULT: {how} | answer: {answer!r}")
-        print(f"[{INSTANCE}] {symbol} | download {t1-t0:.2f}s | OCR {t2-t1:.2f}s | wait-thread {t3-t2:.2f}s | send {t4-t3:.2f}s | total {t4-t0:.2f}s")
+        print(f"[LAG] update arrived {lag:.2f}s after the post was made")
+        print(f"{symbol} | download {t1-t0:.2f}s | OCR {t2-t1:.2f}s | wait-thread {t3-t2:.2f}s | send {t4-t3:.2f}s | total {t4-t0:.2f}s")
     except Exception as e:   # an error on one post never blocks the next posts
         print(f"[error] post {msg.id}: {type(e).__name__}: {e}")
     finally:
@@ -494,23 +407,10 @@ def set_high_priority():
         pass
 
 
-async def print_account():
-    """Runs ONCE at startup: prints which Telegram account this copy is using.
-    Not part of the answer path; gives up after 5s so it can never hold up the startup."""
-    try:
-        me = await asyncio.wait_for(client.get_me(), timeout=5)
-        name = utils.get_display_name(me) or "(no name)"
-        username = f" (@{me.username})" if me.username else ""
-        print(f"[{INSTANCE}] ACCOUNT: {name}{username} | id {me.id}")
-    except Exception as e:
-        print(f"[{INSTANCE}] ACCOUNT: could not read the name ({type(e).__name__}: {e})")
-
-
 async def main():
-    print(f"v10 (always active + location report + 2-copy safe) | instance {INSTANCE}")
+    print("v7 (always active + location report)")
     set_high_priority()
     await client.start()
-    await print_account()
     global CHANNEL_INPUT, CHANNEL_ID, GROUP_INPUT
     CHANNEL_INPUT = await client.get_input_entity(CHANNEL)
     entity = await client.get_entity(CHANNEL_INPUT)
@@ -525,8 +425,7 @@ async def main():
             group = next(c for c in full.chats if c.id == gid)
             GROUP_INPUT = utils.get_input_peer(group)
             client.add_event_handler(group_handler, events.NewMessage(chats=GROUP_INPUT))
-            member = "NO -> join it, otherwise no group updates arrive" if getattr(group, "left", False) else "yes"
-            print(f"Listening to discussion group: {getattr(group, 'title', gid)} | member: {member}")
+            print(f"Listening to discussion group: {getattr(group, 'title', gid)}")
     except Exception as e:
         print(f"Group listener off (using request lookup only): {e}")
 
