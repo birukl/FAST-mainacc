@@ -30,6 +30,7 @@ jobs:
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
-          SESSION: ${{ secrets.SESSION }}
+          SESSION: ${{ secrets.SESSION_B }}
           CHANNEL: ${{ secrets.CHANNEL }}
+          INSTANCE: B
         run: timeout 120m python -u auto_answer.py || true
