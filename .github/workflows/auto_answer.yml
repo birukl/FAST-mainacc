@@ -20,6 +20,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check secrets
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          SESSION: ${{ secrets.SESSION }}
+          CHANNEL: ${{ secrets.CHANNEL }}
+        run: |
+          for v in API_ID API_HASH SESSION CHANNEL; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Secret $v is EMPTY - add it under Settings > Secrets and variables > Actions > Repository secrets"
+              exit 1
+            fi
+          done
+          echo "SESSION length: ${#SESSION}"
+
       - name: Install Tesseract
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr
 
@@ -30,7 +45,10 @@ jobs:
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
-          SESSION: ${{ secrets.SESSION_B }}
+          SESSION: ${{ secrets.SESSION }}
           CHANNEL: ${{ secrets.CHANNEL }}
           INSTANCE: B
-        run: timeout 120m python -u auto_answer.py || true
+        run: |
+          timeout 120m python -u auto_answer.py
+          code=$?
+          if [ $code -ne 0 ] && [ $code -ne 124 ]; then exit $code; fi
