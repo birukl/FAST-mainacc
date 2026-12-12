@@ -307,27 +307,13 @@ async def comment_exists(peer, reply_id):
     """True/False: is there a comment of MY account in this thread? None = could not check.
     Only used after a 'duplicate' answer, so it never slows the first copy."""
     try:
-        async for m in client.iter_messages(peer, reply_to=reply_id, limit=15):
+        async for m in client.iter_messages(peer, reply_to=reply_id, limit=60):
             if m.out:
                 return True
         return False
     except Exception as e:
         print(f"[{INSTANCE}] could not verify duplicate: {type(e).__name__}: {e}")
         return None
-
-
-async def verify_later(peer, reply_id, answer, post_id):
-    """After a 'duplicate', check off the fast path; re-send only if the comment is truly missing."""
-    try:
-        for delay in (1.5, 3.0):
-            await asyncio.sleep(delay)
-            if await comment_exists(peer, reply_id):
-                print(f"[{INSTANCE}] duplicate verified: comment exists")
-                return
-        print(f"[{INSTANCE}] duplicate but NO comment found after 4.5s -> re-sending")
-        await send_fast(peer, answer, reply_id, post_id, fresh_id=True)
-    except Exception as e:
-        print(f"[{INSTANCE}] verify_later error: {type(e).__name__}: {e}")
 
 
 def sent_id(result):
@@ -392,9 +378,16 @@ async def handler(event):
             sent = await send_fast(peer, answer, reply_id, msg.id)
         how = "sent"
         if sent is DUPLICATE:
-            # already posted (by an earlier try of this same account): do NOT wait, verify in background
-            how = "duplicate -> already commented (verifying in background)"
-            asyncio.create_task(verify_later(peer, reply_id, answer, msg.id))
+            exists = await comment_exists(peer, reply_id)
+            if exists is False:
+                await asyncio.sleep(0.3)
+                exists = await comment_exists(peer, reply_id)
+            if exists is False:   # Telegram said duplicate but I see no comment of mine: send again, new id
+                print(f"[{INSTANCE}] duplicate reported but NO comment of mine found -> sending again")
+                sent = await send_fast(peer, answer, reply_id, msg.id, fresh_id=True)
+                how = "re-sent after unverified duplicate"
+            else:
+                how = "duplicate -> other copy already commented (verified)" if exists else "duplicate -> skipped"
         if sent is None:   # fallback: the slow built-in way
             await client.send_message(CHANNEL, answer, comment_to=msg)
             how = "sent by slow fallback"
