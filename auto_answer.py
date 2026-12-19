@@ -83,7 +83,7 @@ DATA_FILE = "data.json"            # symbols with high/low
 ALIASES_FILE = "aliases.json"      # {"gold": "XAUUSD", "us tech 100": "NAS100", ...}
 
 CROP_FRAC = (20 / 720, 315 / 1280, 700 / 720, 410 / 1280)
-LOOKUP_TIMEOUT = 1.0               # seconds before a slow discussion lookup is retried
+LOOKUP_TIMEOUT = 4.0               # Telethon waits out a 2s flood wait INSIDE the call; cancelling it earlier made every retry flood again
 SEND_TIMEOUT = 0.8                 # seconds before a slow send is re-sent (same random_id = no duplicate)
 UPSCALE = 1
 
@@ -99,7 +99,7 @@ DOWNLOAD_GIVE_UP = 15.0            # seconds before giving up on the download co
 FALLBACK_WAIT = 3.0                # if the small image can't be read, wait this long for the full one
 
 # ----- FAST POLLER (fixes the 4-5s delay: Telegram delivers channel updates to us late) -----
-POLL_ON = os.environ.get("POLL", "1") == "1"   # 0 = no poller at all (updates are already fast on this account)
+POLL_ON = os.environ.get("POLL", "0") == "1"   # default OFF: updates already arrive in 0.5-1s and polling gets flood-waited. POLL=1 turns it on
 POLL_NORMAL = 1.5                  # seconds between checks (was 0.35 = Telegram rate-limited us for 15s at a time)
 POLL_BURST = 0.6                   # seconds between checks right after a "ready" message
 BURST_SECONDS = 900                # how long the fast mode stays on after a "ready" message
@@ -261,7 +261,7 @@ GROUP_INPUT = None   # set in main()
 
 
 async def get_discussion_target(post_id, give_up=15.0):
-    """Ask Telegram for the comment thread, GENTLY: attempts are spaced out (every 0.5s, later 1.5s).
+    """Ask Telegram for the comment thread, GENTLY: attempts are spaced 2.2s apart.
     Before, a failed try was repeated after 0.05s = ~20 requests/second -> Telegram answered with
     FLOOD_WAIT (2s each, see your log) which only made us slower."""
     start = time.perf_counter()
@@ -278,15 +278,22 @@ async def get_discussion_target(post_id, give_up=15.0):
         except Exception:                      # not ready yet / slow / any failure: wait a bit, try again
             pass
         n += 1
-        await asyncio.sleep(0.5 if n < 10 else 1.5)
+        await asyncio.sleep(2.2)               # this request allows ~1 call per 2s (your log: FLOOD_WAIT_2 on every faster retry)
     return None
 
 
-async def first_target(rpc_task, fut):
-    """Whichever finds the comment thread first wins: the group update or the request."""
+async def first_target(rpc_task, fut, timeout=8.0):
+    """Whichever finds the comment thread first wins: the group update or the request.
+    Never waits longer than `timeout`: then the caller uses the slow built-in way instead of hanging."""
     pending = {rpc_task, fut}
+    end = time.perf_counter() + timeout
     while pending:
-        done_set, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        left = end - time.perf_counter()
+        if left <= 0:
+            break
+        done_set, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+        if not done_set:
+            break
         for d in done_set:
             if d.cancelled():
                 continue
@@ -494,6 +501,8 @@ async def handle_post(msg, source):
         return
     lag = time.time() - msg.date.timestamp()   # how late Telegram delivered this post to us
     answered.add(msg.id)  # mark first so we never comment twice
+    global last_photo_msg
+    last_photo_msg = msg
     if len(answered) > KEEP_ANSWERED:          # memory cleanup for long runs
         for old in sorted(answered)[: len(answered) - KEEP_ANSWERED]:
             answered.discard(old)
@@ -767,17 +776,26 @@ async def warm_ocr():
         print(f"OCR warm-up skipped: {e}")
 
 
+last_photo_msg = None   # newest photo post seen (used by the warm-up)
+
+
 async def warm_connections():
     """Keeps the connection to the media DC and to Telegram open, so the first real
     download is not the one that pays for opening it. Safe to call often."""
+    global last_photo_msg
     if in_flight > 0:
         return
     try:
-        async for m in client.iter_messages(CHANNEL_INPUT, limit=30):
-            if m.photo:
-                await asyncio.wait_for(m.download_media(bytes), timeout=8)
-                break
+        if last_photo_msg is not None:               # re-use the last photo post: no GetHistory request
+            await asyncio.wait_for(last_photo_msg.download_media(bytes), timeout=8)
+        else:                                        # only at startup / after a failure
+            async for m in client.iter_messages(CHANNEL_INPUT, limit=30):
+                if m.photo:
+                    last_photo_msg = m
+                    await asyncio.wait_for(m.download_media(bytes), timeout=8)
+                    break
     except Exception as e:
+        last_photo_msg = None
         print(f"Download warm-up skipped: {type(e).__name__}: {e}")
     try:
         await asyncio.wait_for(client(PingRequest(ping_id=int.from_bytes(os.urandom(6), "big"))), timeout=3)
@@ -869,7 +887,7 @@ async def print_account():
 
 
 async def main():
-    print(f"v14 (per-account comment id + gentle lookups + safe duplicate + adaptive poller) | instance {INSTANCE}")
+    print(f"v15 (poller off by default + 2.2s lookups + no GetHistory warm-up + first_target timeout) | instance {INSTANCE}")
     global notify_q
     set_high_priority()
     await client.start()
