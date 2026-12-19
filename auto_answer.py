@@ -53,6 +53,22 @@ class DuplicateWatch(logging.Filter):
 
 
 logging.getLogger("telethon.client.users").addFilter(DuplicateWatch())
+
+
+class FloodCount(logging.Filter):
+    """Counts Telethon's 'Sleeping for Ns ... flood wait' lines, so each answer shows how many it hit."""
+    n = 0
+    secs = 0
+
+    def filter(self, record):
+        mm = re.search(r"Sleeping (?:early )?for (\d+)s", record.getMessage())
+        if mm:
+            FloodCount.n += 1
+            FloodCount.secs += int(mm.group(1))
+        return True
+
+
+logging.getLogger("telethon.client.users").addFilter(FloodCount())
 DUPLICATE = object()   # send_fast result: "someone already sent this exact comment"
 
 # ---------- SETTINGS ----------
@@ -67,7 +83,7 @@ DATA_FILE = "data.json"            # symbols with high/low
 ALIASES_FILE = "aliases.json"      # {"gold": "XAUUSD", "us tech 100": "NAS100", ...}
 
 CROP_FRAC = (20 / 720, 315 / 1280, 700 / 720, 410 / 1280)
-LOOKUP_TIMEOUT = 0.5               # seconds before a slow discussion lookup is retried
+LOOKUP_TIMEOUT = 1.0               # seconds before a slow discussion lookup is retried
 SEND_TIMEOUT = 0.8                 # seconds before a slow send is re-sent (same random_id = no duplicate)
 UPSCALE = 1
 
@@ -83,8 +99,9 @@ DOWNLOAD_GIVE_UP = 15.0            # seconds before giving up on the download co
 FALLBACK_WAIT = 3.0                # if the small image can't be read, wait this long for the full one
 
 # ----- FAST POLLER (fixes the 4-5s delay: Telegram delivers channel updates to us late) -----
-POLL_NORMAL = 0.35                 # seconds between checks for a new post (normal)
-POLL_BURST = 0.10                  # seconds between checks right after a "ready" message
+POLL_ON = os.environ.get("POLL", "1") == "1"   # 0 = no poller at all (updates are already fast on this account)
+POLL_NORMAL = 1.5                  # seconds between checks (was 0.35 = Telegram rate-limited us for 15s at a time)
+POLL_BURST = 0.6                   # seconds between checks right after a "ready" message
 BURST_SECONDS = 900                # how long the fast mode stays on after a "ready" message
 
 # ----- NOTIFICATIONS + WIN/LOSS CHECK -----
@@ -243,9 +260,12 @@ async def group_handler(event):
 GROUP_INPUT = None   # set in main()
 
 
-async def get_discussion_target(post_id, give_up=10.0):
-    """Fallback: ask Telegram for the comment thread (retrying fast on slow/failed tries)."""
+async def get_discussion_target(post_id, give_up=15.0):
+    """Ask Telegram for the comment thread, GENTLY: attempts are spaced out (every 0.5s, later 1.5s).
+    Before, a failed try was repeated after 0.05s = ~20 requests/second -> Telegram answered with
+    FLOOD_WAIT (2s each, see your log) which only made us slower."""
     start = time.perf_counter()
+    n = 0
     while time.perf_counter() - start < give_up:
         try:
             r = await asyncio.wait_for(
@@ -255,10 +275,10 @@ async def get_discussion_target(post_id, give_up=10.0):
             m = r.messages[0]
             chat = next(c for c in r.chats if c.id == m.peer_id.channel_id)
             return utils.get_input_peer(chat), m.id
-        except asyncio.TimeoutError:
+        except Exception:                      # not ready yet / slow / any failure: wait a bit, try again
             pass
-        except errors.RPCError:
-            await asyncio.sleep(0.05)
+        n += 1
+        await asyncio.sleep(0.5 if n < 10 else 1.5)
     return None
 
 
@@ -270,7 +290,10 @@ async def first_target(rpc_task, fut):
         for d in done_set:
             if d.cancelled():
                 continue
-            result = d.result()
+            try:
+                result = d.result()
+            except Exception:
+                continue
             if result:
                 for p in pending:
                     p.cancel()
@@ -357,13 +380,19 @@ def reply_kwargs(reply_id):
     return {"reply_to_msg_id": reply_id}
 
 
+ID_SALT = os.urandom(4).hex()   # replaced by the account id at startup (see print_account)
+
+
 def make_random_id(channel_id, post_id):
     """Same post -> same random_id on EVERY copy of this script (any machine, any session of the
     same account). Telegram treats a second message with the same random_id as a duplicate and
     ignores it, so when 2 copies race, only the first comment is posted."""
     if not DEDUPE_ID:
         return int.from_bytes(os.urandom(8), "big", signed=True)
-    h = hashlib.sha256(f"{channel_id}:{post_id}".encode()).digest()
+    # the ACCOUNT id is part of the hash: copies of the SAME account still share the id (no double
+    # comment), but DIFFERENT accounts never collide (before: 3 accounts, same id -> 2 of them got
+    # RANDOM_ID_DUPLICATE and lost ~1.2s)
+    h = hashlib.sha256(f"{ID_SALT}:{channel_id}:{post_id}".encode()).digest()
     return int.from_bytes(h[:8], "big", signed=True)
 
 
@@ -394,6 +423,19 @@ async def send_fast(peer, text, reply_id, post_id, give_up=10.0, fresh_id=False)
         dup_task.cancel()
         if dup in DuplicateWatch.waiters:
             DuplicateWatch.waiters.remove(dup)
+
+
+async def verify_duplicate(peer, reply_id, post_id):
+    """Background only: after a 'duplicate' answer make sure my comment is really there. Tells me if not."""
+    await asyncio.sleep(2.0)
+    await wait_idle()
+    exists = await comment_exists(peer, reply_id)
+    if exists is False:
+        await asyncio.sleep(1.0)
+        exists = await comment_exists(peer, reply_id)
+    if exists is False:
+        notify(f"⚠️ Telegram said 'duplicate' for post {post_id} but I can NOT see my comment in the thread. "
+               f"CHECK THE THREAD BY HAND.", urgent=True)
 
 
 async def comment_exists(peer, reply_id):
@@ -456,6 +498,7 @@ async def handle_post(msg, source):
         for old in sorted(answered)[: len(answered) - KEEP_ANSWERED]:
             answered.discard(old)
     in_flight += 1
+    flood0 = (FloodCount.n, FloodCount.secs)
 
     rest = []
     try:
@@ -510,16 +553,10 @@ async def handle_post(msg, source):
             sent = await send_fast(peer, answer, reply_id, msg.id)
         how = "sent"
         if sent is DUPLICATE:
-            exists = await comment_exists(peer, reply_id)
-            if exists is False:
-                await asyncio.sleep(0.3)
-                exists = await comment_exists(peer, reply_id)
-            if exists is False:   # Telegram said duplicate but I see no comment of mine: send again, new id
-                print(f"[{INSTANCE}] duplicate reported but NO comment of mine found -> sending again")
-                sent = await send_fast(peer, answer, reply_id, msg.id, fresh_id=True)
-                how = "re-sent after unverified duplicate"
-            else:
-                how = "duplicate -> other copy already commented (verified)" if exists else "duplicate -> skipped"
+            # Telegram says it already has this exact comment (earlier try of mine, or another copy on the
+            # same account). Do NOT send again: that could post the comment twice. Check quietly later.
+            how = "duplicate -> Telegram already has this comment"
+            spawn(verify_duplicate(peer, reply_id, msg.id))
         if sent is None:   # fallback: the slow built-in way
             sent = await client.send_message(CHANNEL, answer, comment_to=msg)
             how = "sent by slow fallback"
@@ -538,7 +575,8 @@ async def handle_post(msg, source):
         print(f"[{INSTANCE}] [LAG] seen via {source.upper()} {lag:.2f}s after the post was made")
         print(f"[{INSTANCE}] RESULT: {how} | answer: {answer!r}")
         print(f"[{INSTANCE}] {symbol} | image {img_label} | download {t1-t0:.2f}s | OCR {t2-t1:.2f}s | "
-              f"wait-thread {t3-t2:.2f}s | send {t4-t3:.2f}s | total {t4-t0:.2f}s")
+              f"wait-thread {t3-t2:.2f}s | send {t4-t3:.2f}s | total {t4-t0:.2f}s | "
+              f"flood-waits {FloodCount.n - flood0[0]} ({FloodCount.secs - flood0[1]}s) | account DC {client.session.dc_id}")
     except Exception as e:   # an error on one post never blocks the next posts
         print(f"[error] post {msg.id}: {type(e).__name__}: {e}")
         notify(f"⚠️ Error on post {msg.id}: {type(e).__name__}: {e}", urgent=True)
@@ -548,13 +586,15 @@ async def handle_post(msg, source):
 
 
 async def poller():
-    """Asks Telegram for new posts every fraction of a second. The normal update push arrives
-    4-5s late on this account; this finds the post in ~0.2s and feeds it to the same handler."""
+    """Asks Telegram for new posts. It SLOWS DOWN by itself if Telegram starts rate-limiting it
+    (your log: 14-16s flood waits on GetHistory when it ran every 0.35s)."""
     global last_seen_id
+    slow = 1.0
     while not done:
         if in_flight > 0:          # never compete with an answer that is being sent
             await asyncio.sleep(0.1)
             continue
+        t = time.perf_counter()
         try:
             msgs = await client.get_messages(CHANNEL_INPUT, limit=5, min_id=last_seen_id)
             for m in sorted(msgs, key=lambda x: x.id):
@@ -567,7 +607,13 @@ async def poller():
         except Exception as e:
             print(f"[poll] {type(e).__name__}: {e}")
             await asyncio.sleep(0.5)
-        await asyncio.sleep(POLL_BURST if time.time() < burst_until else POLL_NORMAL)
+        took = time.perf_counter() - t
+        if took > 2.0:             # Telethon slept inside the call = Telegram is rate-limiting us
+            slow = min(slow * 2, 8.0)
+            print(f"[poll] rate-limited (call took {took:.0f}s) -> polling slower x{slow:.0f}")
+        else:
+            slow = max(1.0, slow * 0.9)
+        await asyncio.sleep((POLL_BURST if time.time() < burst_until else POLL_NORMAL) * slow)
 
 
 bg_tasks = set()   # keeps a strong reference to background tasks so Python never drops them half-way
@@ -815,13 +861,15 @@ async def print_account():
         me = await asyncio.wait_for(client.get_me(), timeout=5)
         name = utils.get_display_name(me) or "(no name)"
         username = f" (@{me.username})" if me.username else ""
+        global ID_SALT
+        ID_SALT = str(me.id)
         print(f"[{INSTANCE}] ACCOUNT: {name}{username} | id {me.id}")
     except Exception as e:
         print(f"[{INSTANCE}] ACCOUNT: could not read the name ({type(e).__name__}: {e})")
 
 
 async def main():
-    print(f"v13 (fast poller + fast download + notifications + win/loss) | instance {INSTANCE}")
+    print(f"v14 (per-account comment id + gentle lookups + safe duplicate + adaptive poller) | instance {INSTANCE}")
     global notify_q
     set_high_priority()
     await client.start()
@@ -854,7 +902,8 @@ async def main():
     global last_seen_id
     latest = await client.get_messages(CHANNEL_INPUT, limit=1)
     last_seen_id = latest[0].id if latest else 0
-    spawn(poller())
+    if POLL_ON:
+        spawn(poller())
     spawn(keep_warm())
 
     name = getattr(entity, "title", None) or CHANNEL
